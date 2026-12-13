@@ -18,6 +18,12 @@
 - 主程序"设置 → 插件 → 随机点名"导入 .txt / .docx，也可在设置页手动增删
 - 每行一个名字；支持"1.小明 / (3)王五 / 第5名 张三"式序号自动去除
 - 抽取策略：默认洗牌队列不重复（取完自动重洗）；开启"概率抽点"后按每人权重加权抽取
+
+分课名单（2.2.0 起）：
+- 设置页「名单范围」可以打开「每节课用各自的名单」：这节课导入谁，就只有这节课点谁
+- 分组方式二选一：按课节（同一门课的不同节次各算一份）/ 按科目（同科目所有课时共用一份）
+- 没配专属名单的课自动回退到默认名单，绝不会出现"某个课点不出人"
+- 同时只能有一份在编辑：设置页会给正在编辑的那份标出处于哪节课
 """
 
 from __future__ import annotations
@@ -63,6 +69,9 @@ class RollConfig(ConfigBaseModel):
     secrandom_version: str = ""    # ""=自动识别 | 2=SecRandom 2 代 | 3=SecRandom 3 代
     secrandom_path: str = ""       # 旧版的全局位置；升级时会被搬进每一代自己的格子里
     secrandom_paths: dict = {}     # 每一代自己的位置：{"2": …, "3": …}，互不影响
+    # 分课名单
+    roster_scope: str = "global"   # global=所有课共用一份名单 | lesson=每节课各自一份
+    lesson_group_by: str = "entry"  # entry=按课节分 | subject=按科目分
 
 
 def _load_secrandom_service():
@@ -176,14 +185,20 @@ class Plugin(CW2Plugin):
     def __init__(self, api: PluginAPI):
         super().__init__(api)
         self._config = RollConfig()
-        self._roster: list[str] = []
-        self._weights: dict[str, int] = {}
-        self._shuffled: list[str] = []
-        self._index = 0
+        self._roster: list[str] = []        # 默认名单（所有课共用那份）
+        self._weights: dict[str, int] = {}  # 默认名单的权重
+        # 分课名单：{分组键: {"label": 显示名, "names": [...], "weights": {...}}}
+        # 分组键形如 "entry:<课节id>" / "subject:<科目id>"，老用户没有这个文件就是空表
+        self._lessons: dict[str, dict] = {}
+        self._edit_key: str | None = None       # 设置页正在编辑哪一份（None=默认名单）
+        self._last_lesson_key: str | None = None  # 上一次看到的课节键，用来发现"换课了"
+        self._shuffle: dict[str, list[str]] = {}  # 每个作用域自己的洗牌队列
+        self._shuffle_idx: dict[str, int] = {}
         self._engine: QQmlApplicationEngine | None = None
         self._windows: list = []
         self._roster_file = _data_file(".roll_roster.json")
         self._weights_file = _data_file(".roll_weights.json")
+        self._lessons_file = _data_file(".roll_lessons.json")
         self._pos_file = _data_file(".roll_pos.json")
         self._pos = self._default_pos()
         # 「本节课隐藏」的运行时状态：只收起窗口，不写 window_visible 配置
@@ -202,6 +217,7 @@ class Plugin(CW2Plugin):
         self._sr_timer.timeout.connect(self._poll_secrandom)
         self._load_roster()
         self._load_weights()
+        self._load_lessons()
         self._load_pos()
 
     # ── 生命周期 ──────────────────────────────────────────────
@@ -250,6 +266,7 @@ class Plugin(CW2Plugin):
             self._migrate_secrandom_path()
             self._start_secrandom_watch()
         self._connect_runtime()
+        self._sync_lesson_scope(force=True)
         if self._config.window_visible:
             self._create_windows()
 
@@ -403,7 +420,307 @@ class Plugin(CW2Plugin):
                 return w
         return None
 
-    # ── 名单管理 ─────────────────────────────────────────────
+    # ── 名单：默认名单 + 分课名单 ─────────────────────────────
+    #
+    # 三层关系，别混：
+    #   self._roster / self._weights   默认名单（所有课共用那份，老版本就是它，文件与接口不变）
+    #   self._lessons                  分课名单 {分组键: {label, names, weights}}
+    #   self._edit_key                 设置页此刻在改哪一份（None=默认名单）
+    #
+    # 点名吃的是「生效名单」= 本节有专属名单就用它，没有就回退默认名单。
+    # 所以给设置页用的 getRoster/getRosterCount 走编辑作用域，
+    # 而给结果窗口用的 roster 属性走生效清单，两者可以不是同一份。
+
+    _DEFAULT_SCOPE = "__default__"
+
+    def _scope_id(self, key=None) -> str:
+        """作用域标识：None / 空串都归到默认名单。"""
+        k = self._edit_key if key is None else key
+        return str(k) if k else self._DEFAULT_SCOPE
+
+    def _scope_names(self, sid: str) -> list:
+        if sid == self._DEFAULT_SCOPE:
+            return list(self._roster)
+        return [str(n) for n in ((self._lessons.get(sid) or {}).get("names") or [])]
+
+    def _scope_weights(self, sid: str) -> dict:
+        if sid == self._DEFAULT_SCOPE:
+            return dict(self._weights)
+        raw = (self._lessons.get(sid) or {}).get("weights") or {}
+        return {str(k): int(v) for k, v in raw.items() if isinstance(k, str)}
+
+    def _write_scope_names(self, sid: str, names: list) -> None:
+        names = [str(n) for n in names if str(n).strip()]
+        if sid == self._DEFAULT_SCOPE:
+            self._roster = names
+            self._weights = {k: v for k, v in self._weights.items() if k in names}
+            return
+        g = self._lessons.setdefault(sid, self._new_group(sid))
+        g["names"] = names
+        g["weights"] = {k: v for k, v in (g.get("weights") or {}).items() if k in names}
+
+    def _write_scope_weights(self, sid: str, weights: dict) -> None:
+        if sid == self._DEFAULT_SCOPE:
+            self._weights = dict(weights)
+            return
+        g = self._lessons.setdefault(sid, self._new_group(sid))
+        g["weights"] = dict(weights)
+
+    def _save_scope(self, sid: str) -> None:
+        if sid == self._DEFAULT_SCOPE:
+            self._save_roster()
+            self._save_weights()
+        else:
+            self._save_lessons()
+
+    # ── 课节 / 科目 → 分组的键与名字 ──────────────────────────
+
+    def _current_entry(self):
+        """当前的运行态课节（dict），拿不到就 None。"""
+        try:
+            entry = getattr(self.api.runtime, "current_entry", None)
+        except Exception:
+            return None
+        return entry if isinstance(entry, dict) and entry else None
+
+    def _current_subject_name(self) -> str:
+        try:
+            subj = getattr(self.api.runtime, "current_subject", None)
+        except Exception:
+            return ""
+        if not subj:
+            return ""
+        if isinstance(subj, dict):
+            return str(subj.get("name") or subj.get("simplifiedName") or "").strip()
+        return str(getattr(subj, "name", "") or "").strip()
+
+    def _lesson_scope_key(self) -> str | None:
+        """当前这节课的分组键；没开分课名单 / 不在课上时返回 None。"""
+        if str(self._config.roster_scope) != "lesson":
+            return None
+        entry = self._current_entry()
+        if not entry:
+            return None
+        if str(self._config.lesson_group_by) == "subject":
+            sid = str(entry.get("subjectId") or "").strip()
+            if sid:
+                return f"subject:{sid}"
+        eid = str(entry.get("id") or "").strip()
+        return f"entry:{eid}" if eid else None
+
+    def _entry_label(self, entry: dict) -> str:
+        """给一份名单起名：星期 + 科目/标题 + 起止时间。"""
+        title = (str(entry.get("title") or "").strip()
+                 or self._current_subject_name()
+                 or str(entry.get("type") or "").strip()
+                 or "课程")
+        start = str(entry.get("startTime") or "").strip()
+        end = str(entry.get("endTime") or "").strip()
+        span = f"{start}-{end}" if start and end else (start or end)
+        day = ""
+        try:
+            d = getattr(self.api.runtime, "current_day_of_week", None)
+            if isinstance(d, int) and 1 <= d <= 7:
+                day = "周" + "一二三四五六日"[d - 1]
+            elif isinstance(d, str) and d.strip():
+                day = d.strip()
+        except Exception:
+            day = ""
+        return " ".join(p for p in (day, title, span) if p)
+
+    def _default_label(self, key: str) -> str:
+        """新分组的默认显示名。"""
+        if key.startswith("subject:"):
+            name = self._current_subject_name()
+            return f"{name}（所有课时共用）" if name else key.split(":", 1)[-1]
+        entry = self._current_entry()
+        if entry and key == f"entry:{entry.get('id')}":
+            return self._entry_label(entry)
+        return key.split(":", 1)[-1]
+
+    def _new_group(self, key: str) -> dict:
+        return {"label": self._default_label(key), "names": [], "weights": {}}
+
+    def _active_scope_id(self) -> str:
+        """点名真正吃的那份名单：本节有专属名单就用它，否则默认名单。"""
+        key = self._lesson_scope_key()
+        if key and (self._lessons.get(key) or {}).get("names"):
+            return key
+        return self._DEFAULT_SCOPE
+
+    def _sync_lesson_scope(self, force: bool = False) -> None:
+        """换课 / 改设置时把「编辑作用域」跟到当前这节课。
+
+        只在课节真的变了（或 force）时才动，避免运行态每次 tick 都刷一遍设置页。
+        """
+        key = self._lesson_scope_key()
+        changed = force or key != self._last_lesson_key
+        self._last_lesson_key = key
+        new_edit = key if str(self._config.roster_scope) == "lesson" else None
+        if new_edit != self._edit_key:
+            self._edit_key = new_edit
+            changed = True
+        if changed:
+            self._reset_shuffle(self._active_scope_id())
+            self.rosterChanged.emit()
+
+    # ── 分课名单：设置页接口 ─────────────────────────────────
+
+    @Slot(result=str)
+    def getEditScope(self) -> str:
+        """设置页正在编辑哪一份（"__default__"=默认名单）。"""
+        return self._scope_id()
+
+    @Slot(str)
+    def setEditScope(self, key: str) -> None:
+        """设置页切换编辑对象；切到「本节课」时第一次编辑自动建一份空名单。"""
+        k = str(key or "").strip() or self._DEFAULT_SCOPE
+        if k != self._DEFAULT_SCOPE and k not in self._lessons:
+            if k != self._lesson_scope_key():
+                logger.warning(f"[rollcall] 不认识的名单分组: {k}")
+                return
+            self._lessons[k] = self._new_group(k)
+            self._save_lessons()
+        self._edit_key = None if k == self._DEFAULT_SCOPE else k
+        self.rosterChanged.emit()
+
+    @Slot(result=list)
+    def getScopes(self) -> list:
+        """设置页的名单分组列表：默认名单 + 已有分组 +（本节还没建时）本节占位。"""
+        active = self._active_scope_id()
+        cur = self._scope_id()
+        now = self._lesson_scope_key()
+        out = [{
+            "key": self._DEFAULT_SCOPE,
+            "label": "默认名单（所有课共用）",
+            "count": len(self._roster),
+            "active": active == self._DEFAULT_SCOPE,
+            "editing": cur == self._DEFAULT_SCOPE,
+            "current": False,
+        }]
+        if now and now not in self._lessons:
+            # 本节还空着：也给个位置，否则设置页看不出「现在编辑的是本节」
+            out.append({
+                "key": now,
+                "label": self._default_label(now) + "（还没建）",
+                "count": 0,
+                "active": False,
+                "editing": cur == now,
+                "current": True,
+            })
+        for k, g in self._lessons.items():
+            out.append({
+                "key": k,
+                "label": str(g.get("label") or self._default_label(k)),
+                "count": len(g.get("names") or []),
+                "active": k == active,
+                "editing": k == cur,
+                "current": k == now,
+            })
+        return out
+
+    @Slot(result=dict)
+    def currentLessonInfo(self) -> dict:
+        """当前这节课的名单情况，设置页顶部提示用。"""
+        entry = self._current_entry()
+        key = self._lesson_scope_key()
+        active = self._active_scope_id()
+        group = self._lessons.get(key) or {} if key else {}
+        return {
+            "inClass": bool(entry) and str(self._config.roster_scope) == "lesson",
+            "scope": str(self._config.roster_scope),
+            "groupBy": str(self._config.lesson_group_by),
+            "key": key or "",
+            "label": str(group.get("label") or ""),
+            "count": len(self._scope_names(active)),
+            "source": "lesson" if active != self._DEFAULT_SCOPE else "default",
+            "hasLessonRoster": bool(group.get("names")),
+            "title": self._entry_label(entry) if entry else "",
+        }
+
+    @Slot(str)
+    def setRosterScope(self, value: str) -> None:
+        """global=所有课共用一份名单 / lesson=每节课各自一份。"""
+        self._config.roster_scope = "lesson" if str(value) == "lesson" else "global"
+        self._save_config()
+        self._sync_lesson_scope(force=True)
+        self.configChanged.emit()
+
+    @Slot(str)
+    def setLessonGroupBy(self, value: str) -> None:
+        """entry=按课节分 / subject=同一科目的所有课时共用。"""
+        self._config.lesson_group_by = "subject" if str(value) == "subject" else "entry"
+        self._save_config()
+        self._sync_lesson_scope(force=True)
+        self.configChanged.emit()
+
+    @Slot(result=bool)
+    def createScopeForCurrent(self) -> bool:
+        """给本节课建一份名单；默认名单非空时先抄一份过去（免得空着点不出人）。"""
+        key = self._lesson_scope_key()
+        if not key:
+            return False
+        g = self._lessons.setdefault(key, self._new_group(key))
+        if not g.get("names") and self._roster:
+            g["names"] = list(self._roster)
+            g["weights"] = {n: int(self._weights.get(n, 100)) for n in self._roster}
+        self._save_lessons()
+        self._edit_key = key
+        self._reset_shuffle(key)
+        self.rosterChanged.emit()
+        return True
+
+    @Slot(str)
+    def copyDefaultToScope(self, key: str) -> None:
+        """把默认名单整份复制到某个分组（通常是当前这节课）。"""
+        k = str(key or "").strip()
+        if not k or k == self._DEFAULT_SCOPE:
+            return
+        g = self._lessons.setdefault(k, self._new_group(k))
+        g["names"] = list(self._roster)
+        g["weights"] = {n: int(self._weights.get(n, 100)) for n in self._roster}
+        self._save_lessons()
+        self._reset_shuffle(k)
+        self.rosterChanged.emit()
+
+    @Slot(str)
+    def deleteScope(self, key: str) -> None:
+        """删掉一份分课名单，那节课之后回到默认名单。"""
+        k = str(key or "").strip()
+        if not k or k == self._DEFAULT_SCOPE:
+            return
+        if self._lessons.pop(k, None) is None:
+            return
+        self._shuffle.pop(k, None)
+        self._shuffle_idx.pop(k, None)
+        if self._edit_key == k:
+            self._edit_key = None
+        self._save_lessons()
+        self._reset_shuffle(self._active_scope_id())
+        self.rosterChanged.emit()
+
+    @Slot(str, str)
+    def renameScope(self, key: str, label: str) -> None:
+        """改一份分课名单的显示名（比如把「化学」改成「化学（3）班」）。"""
+        k = str(key or "").strip()
+        name = str(label or "").strip()
+        if not k or not name or k == self._DEFAULT_SCOPE:
+            return
+        g = self._lessons.get(k)
+        if g is None:
+            return
+        g["label"] = name
+        self._save_lessons()
+        self.rosterChanged.emit()
+
+    @Slot(str, result=str)
+    def scopeLabel(self, key: str) -> str:
+        k = str(key or "").strip() or self._DEFAULT_SCOPE
+        if k == self._DEFAULT_SCOPE:
+            return "默认名单"
+        return str((self._lessons.get(k) or {}).get("label") or k)
+
+    # ── 名单编辑（动的是「正在编辑」那一份）───────────────────
 
     @Slot(str)
     def importRoster(self, path: str) -> None:
@@ -425,90 +742,110 @@ class Plugin(CW2Plugin):
         if not names:
             logger.warning(f"[rollcall] 名单解析为空: {path}")
             return
-        self._roster = names
-        self._reset_shuffle()
-        self._save_roster()
+        sid = self._scope_id()
+        self._write_scope_names(sid, names)
+        self._reset_shuffle(sid)
+        self._save_scope(sid)
         self.rosterChanged.emit()
-        logger.info(f"[rollcall] 已导入 {len(names)} 个名字")
+        logger.info(f"[rollcall] 已导入 {len(names)} 个名字 → {self.scopeLabel(sid)}")
 
     @Slot(str)
     def addName(self, name: str) -> None:
-        """在设置页手动添加一个名字（去序号、去重）。"""
+        """在设置页手动添加一个名字（去序号、去重），加进正在编辑的那一份。"""
         cleaned = _clean_line(str(name))
-        if not cleaned or cleaned in self._roster:
+        sid = self._scope_id()
+        names = self._scope_names(sid)
+        if not cleaned or cleaned in names:
             return
-        self._roster.append(cleaned)
-        self._weights.setdefault(cleaned, 100)
-        self._reset_shuffle()
-        self._save_roster()
-        self._save_weights()
+        names.append(cleaned)
+        self._write_scope_names(sid, names)
+        weights = self._scope_weights(sid)
+        weights.setdefault(cleaned, 100)
+        self._write_scope_weights(sid, weights)
+        self._reset_shuffle(sid)
+        self._save_scope(sid)
         self.rosterChanged.emit()
 
     @Slot(str)
     def removeName(self, name: str) -> None:
-        """从名单中删除某人（同时清理其权重）。"""
-        if name not in self._roster:
+        """从正在编辑的名单里删掉某人（同时清理其权重）。"""
+        sid = self._scope_id()
+        names = self._scope_names(sid)
+        if name not in names:
             return
-        self._roster = [n for n in self._roster if n != name]
-        self._weights.pop(name, None)
-        self._reset_shuffle()
-        self._save_roster()
-        self._save_weights()
+        self._write_scope_names(sid, [n for n in names if n != name])
+        weights = self._scope_weights(sid)
+        weights.pop(name, None)
+        self._write_scope_weights(sid, weights)
+        self._reset_shuffle(sid)
+        self._save_scope(sid)
         self.rosterChanged.emit()
 
     @Slot(result=int)
     def getRosterCount(self) -> int:
-        return len(self._roster)
+        return len(self._scope_names(self._scope_id()))
 
     @Slot(result=list)
     def getRoster(self) -> list:
-        return list(self._roster)
+        return self._scope_names(self._scope_id())
 
     @Slot(result=dict)
     def getWeights(self) -> dict:
-        """返回 {姓名: 权重}，未设置的默认 100。"""
-        return {n: int(self._weights.get(n, 100)) for n in self._roster}
+        """返回 {姓名: 权重}，未设置的默认 100（只含正在编辑那份名单里的人）。"""
+        sid = self._scope_id()
+        names = self._scope_names(sid)
+        weights = self._scope_weights(sid)
+        return {n: int(weights.get(n, 100)) for n in names}
 
     @Slot(str, int)
     def setWeight(self, name: str, value: int) -> None:
         """设置某人的抽中权重比例（1 ~ 100，越大越容易被抽到）。"""
-        if name not in self._roster:
+        sid = self._scope_id()
+        if name not in self._scope_names(sid):
             return
-        self._weights[name] = max(1, min(100, int(value)))
-        self._save_weights()
+        weights = self._scope_weights(sid)
+        weights[name] = max(1, min(100, int(value)))
+        self._write_scope_weights(sid, weights)
+        self._save_scope(sid)
         self.rosterChanged.emit()
 
     @Slot()
     def resetWeights(self) -> None:
-        """把所有名字的权重恢复为默认值 100。"""
-        self._weights = {n: 100 for n in self._roster}
-        self._save_weights()
+        """把正在编辑那份名单的权重全部恢复为 100。"""
+        sid = self._scope_id()
+        self._write_scope_weights(sid, {n: 100 for n in self._scope_names(sid)})
+        self._save_scope(sid)
         self.rosterChanged.emit()
 
     @Slot()
     def clearRoster(self) -> None:
-        self._roster = []
-        self._shuffled = []
-        self._index = 0
-        self._weights = {}
-        self._save_roster()
-        self._save_weights()
+        """清空正在编辑的那份名单（默认名单 / 本节课名单各自独立）。"""
+        sid = self._scope_id()
+        self._write_scope_names(sid, [])
+        self._write_scope_weights(sid, {})
+        self._shuffle[sid] = []
+        self._shuffle_idx[sid] = 0
+        self._save_scope(sid)
         self.rosterChanged.emit()
+        logger.info(f"[rollcall] 已清空 {self.scopeLabel(sid)}")
 
     @Slot(int, result=list)
     def pickBatch(self, count: int) -> list:
-        """抽取 count 个名字。
+        """抽取 count 个名字（用「生效名单」：本节专属名单优先，否则默认名单）。
 
         - 概率抽点开启：按权重加权、不放回抽取
         - 不重复开启：走洗牌队列（取完自动重洗）
         - 都关闭：纯随机、可能重复
         """
-        if not self._roster:
+        sid = self._active_scope_id()
+        names = self._scope_names(sid)
+        if not names:
             return []
         n = max(1, min(10, int(count)))
         if self._config.luck_enabled:
-            pool = list(self._roster)
-            weights = [max(1, min(100, int(self._weights.get(x, 100)))) for x in pool]
+            pool = list(names)
+            wmap = self._scope_weights(sid)
+            weights = [max(1, min(100, int(wmap.get(x, 100)))) for x in pool]
             out: list[str] = []
             for _ in range(min(n, len(pool))):
                 i = random.choices(range(len(pool)), weights=weights, k=1)[0]
@@ -516,15 +853,23 @@ class Plugin(CW2Plugin):
                 weights.pop(i)
             return out
         if not self._config.no_repeat:
-            return [random.choice(self._roster) for _ in range(n)]
+            return [random.choice(names) for _ in range(n)]
+        # 名单被改过（长度或成员变了）就重洗，避免队列和名单对不上
+        queue = self._shuffle.get(sid)
+        if not queue or len(queue) != len(names) or set(queue) != set(names):
+            self._reset_shuffle(sid)
         out = []
         for _ in range(n):
-            if self._index >= len(self._shuffled):
-                self._reset_shuffle()
-            if not self._shuffled:
+            queue = self._shuffle.get(sid) or []
+            idx = self._shuffle_idx.get(sid, 0)
+            if idx >= len(queue):
+                self._reset_shuffle(sid)
+                queue = self._shuffle.get(sid) or []
+                idx = 0
+            if not queue:
                 break
-            out.append(self._shuffled[self._index])
-            self._index += 1
+            out.append(queue[idx])
+            self._shuffle_idx[sid] = idx + 1
         return out
 
     # ── 跨窗口桥接（按钮 → 结果窗口）─────────────────────────
@@ -595,7 +940,8 @@ class Plugin(CW2Plugin):
             btn.setVisible(True)
 
     def _on_runtime_tick(self, *_args) -> None:
-        """上一节结束后恢复按钮：换节 / 下课都会让 current_entry 变化。"""
+        """运行态变化：换课时同步名单作用域，顺带恢复「本节课隐藏」的按钮。"""
+        self._sync_lesson_scope()
         if not self._lesson_hidden:
             return
         if self._entry_key() != self._lesson_key:
@@ -1048,7 +1394,8 @@ class Plugin(CW2Plugin):
     secrandomAction = Property(str, _get_secrandom_action, notify=configChanged)
 
     def _get_roster(self) -> list:
-        return list(self._roster)
+        """生效名单：结果窗口滚动用（本节专属名单优先，否则默认名单）。"""
+        return self._scope_names(self._active_scope_id())
 
     roster = Property("QVariantList", _get_roster, notify=rosterChanged)
 
@@ -1227,10 +1574,13 @@ class Plugin(CW2Plugin):
 
     # ── 持久化 ───────────────────────────────────────────────
 
-    def _reset_shuffle(self) -> None:
-        self._shuffled = list(self._roster)
-        random.shuffle(self._shuffled)
-        self._index = 0
+    def _reset_shuffle(self, sid: str | None = None) -> None:
+        """重洗某个作用域的队列；不传就用生效名单那一份。"""
+        sid = sid or self._active_scope_id()
+        queue = self._scope_names(sid)
+        random.shuffle(queue)
+        self._shuffle[sid] = queue
+        self._shuffle_idx[sid] = 0
 
     def _save_config(self) -> None:
         try:
@@ -1245,7 +1595,7 @@ class Plugin(CW2Plugin):
                 # 只接受非空字符串，避免损坏数据产生空项/非字符串项
                 self._roster = [n.strip() for n in (data or [])
                                 if isinstance(n, str) and n.strip()]
-                self._reset_shuffle()
+                self._reset_shuffle(self._DEFAULT_SCOPE)
         except Exception:
             self._roster = []
 
@@ -1277,6 +1627,47 @@ class Plugin(CW2Plugin):
             )
         except Exception as e:
             logger.warning(f"[rollcall] 保存权重失败: {e}")
+
+    def _load_lessons(self) -> None:
+        """读取分课名单；坏数据一律当没有，绝不影响默认名单。"""
+        try:
+            if not self._lessons_file.exists():
+                return
+            data = json.loads(self._lessons_file.read_text(encoding="utf-8"))
+            groups = data.get("groups") if isinstance(data, dict) else None
+            if not isinstance(groups, dict):
+                return
+            clean: dict[str, dict] = {}
+            for k, g in groups.items():
+                if not isinstance(k, str) or not k or not isinstance(g, dict):
+                    continue
+                names = [str(n).strip() for n in (g.get("names") or [])
+                         if isinstance(n, str) and str(n).strip()]
+                raw_w = g.get("weights") or {}
+                weights = {str(kk): max(1, min(100, int(vv)))
+                           for kk, vv in raw_w.items()
+                           if isinstance(kk, str) and isinstance(vv, (int, float))
+                           and kk in names}
+                clean[k] = {
+                    "label": str(g.get("label") or "").strip() or k,
+                    "names": names,
+                    "weights": weights,
+                }
+            self._lessons = clean
+            logger.info(f"[rollcall] 已载入 {len(clean)} 份分课名单")
+        except Exception as e:
+            logger.warning(f"[rollcall] 读取分课名单失败: {e}")
+            self._lessons = {}
+
+    def _save_lessons(self) -> None:
+        try:
+            self._lessons_file.write_text(
+                json.dumps({"version": 1, "groups": self._lessons},
+                           ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as e:
+            logger.warning(f"[rollcall] 保存分课名单失败: {e}")
 
     # ── 设置页 ───────────────────────────────────────────────
 

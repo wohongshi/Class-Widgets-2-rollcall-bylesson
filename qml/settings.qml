@@ -35,6 +35,14 @@ PluginPage {
     property string srVersionValue: ""                 // ""=自动识别 / "2" / "3"
     property string srPathValue: ""                    // 手动指定的主程序或目录
     property string srInfoText: "（切到 SecRandom 后自动探测）"
+    // ── 分课名单 ──
+    property string rosterScopeValue: "global"   // global=所有课共用 / lesson=每节课各自一份
+    property string groupByValue: "entry"        // entry=按课节 / subject=按科目
+    property var scopeList: []                   // [{key,label,count,active,editing,current}]
+    property string editScopeKey: "__default__"
+    property string editScopeLabel: "默认名单"
+    property string lessonInfoText: ""
+    property bool lessonInClass: false
 
     // 设置页显示用：当前挑的是哪一代 SecRandom
     readonly property string srVersionLabel: srVersionValue === "2" ? "2 代"
@@ -66,6 +74,8 @@ PluginPage {
         btnWidthValue = cfg.button_width || 52
         btnHeightValue = cfg.button_height || 40
         animSecondsValue = cfg.animation_seconds || 3
+        rosterScopeValue = cfg.roster_scope || "global"
+        groupByValue = cfg.lesson_group_by || "entry"
         srVersionValue = cfg.secrandom_version || ""
         srPathValue = (typeof backend.currentSecrandomPath === "function")
                       ? backend.currentSecrandomPath() : (cfg.secrandom_path || "")
@@ -79,6 +89,32 @@ PluginPage {
         countValue = backend.getRosterCount()
         rosterPreview = backend.getRoster()
         weightsMap = backend.getWeights()
+        refreshScopes()
+    }
+
+    // 名单分组列表 + 「本节正在用哪份」的说明
+    function refreshScopes() {
+        if (!backend) return
+        scopeList = (typeof backend.getScopes === "function") ? backend.getScopes() : []
+        editScopeKey = (typeof backend.getEditScope === "function")
+                       ? backend.getEditScope() : "__default__"
+        editScopeLabel = (typeof backend.scopeLabel === "function")
+                         ? backend.scopeLabel(editScopeKey) : "默认名单"
+        var info = (typeof backend.currentLessonInfo === "function")
+                   ? backend.currentLessonInfo() : null
+        lessonInClass = info ? (info.inClass === true) : false
+        if (info) {
+            if (info.inClass) {
+                lessonInfoText = info.hasLessonRoster
+                    ? "这一节用自己那份名单（" + info.count + " 人），导入/添加只改本节"
+                    : "这一节还没专属名单，暂用默认名单（" + info.count + " 人）；"
+                      + "点「给本节课建一份」就只改本节"
+            } else if (info.scope === "lesson") {
+                lessonInfoText = "当前不在课上，点名用的是默认名单"
+            } else {
+                lessonInfoText = "所有课共用一份名单，点名用的是它"
+            }
+        }
     }
 
     // 只在真的用 SecRandom 时才去探测：没选它就别扫盘，省掉没必要的开销
@@ -508,6 +544,127 @@ PluginPage {
             }
         }
 
+        // ── 名单范围（每节课一份 / 所有课共用一份）──────────
+        Text { text: "名单范围"; font.bold: true }
+
+        SettingCard {
+            Layout.fillWidth: true
+            icon.name: "ic_fluent_book_20_regular"
+            title: "每节课用各自的名单"
+            description: "打开后按课程表分名单：这节课导入谁，就只有这节课点谁；没配名单的课自动回退到默认名单。"
+            Switch {
+                checked: root.rosterScopeValue === "lesson"
+                onCheckedChanged: {
+                    root.rosterScopeValue = checked ? "lesson" : "global"
+                    if (root.ready && backend) backend.setRosterScope(root.rosterScopeValue)
+                }
+            }
+        }
+
+        SettingCard {
+            Layout.fillWidth: true
+            visible: root.rosterScopeValue === "lesson"
+            icon.name: "ic_fluent_organization_20_regular"
+            title: "怎么分"
+            description: "按课节：同一门课的不同节次各算一份（推荐）；按科目：同一科目的所有课时共用一份。"
+            RowLayout {
+                spacing: 8
+                Button {
+                    text: root.groupByValue === "entry" ? "· 按课节" : "按课节"
+                    onClicked: {
+                        root.groupByValue = "entry"
+                        if (root.ready && backend) backend.setLessonGroupBy("entry")
+                    }
+                }
+                Button {
+                    text: root.groupByValue === "subject" ? "· 按科目" : "按科目"
+                    onClicked: {
+                        root.groupByValue = "subject"
+                        if (root.ready && backend) backend.setLessonGroupBy("subject")
+                    }
+                }
+            }
+        }
+
+        SettingCard {
+            Layout.fillWidth: true
+            visible: root.rosterScopeValue === "lesson"
+            icon.name: "ic_fluent_list_20_regular"
+            title: "正在编辑哪份名单"
+            description: root.lessonInfoText
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                // 名单分组：一排小按钮，点一下就切到那份去编辑
+                Flickable {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 34
+                    contentWidth: scopeRow.implicitWidth
+                    flickableDirection: Flickable.HorizontalFlick
+                    clip: true
+                    ScrollBar.horizontal: ScrollBar { }
+
+                    Row {
+                        id: scopeRow
+                        spacing: 6
+
+                        Repeater {
+                            model: root.scopeList
+                            delegate: Button {
+                                required property var modelData
+                                height: 30
+                                text: (modelData.editing ? "· " : "") + modelData.label
+                                      + (modelData.count > 0 ? "（" + modelData.count + "）" : " · 空")
+                                      + (modelData.current ? " 本节" : "")
+                                onClicked: if (backend) backend.setEditScope(modelData.key)
+                            }
+                        }
+                    }
+                }
+
+                RowLayout {
+                    spacing: 8
+                    Button {
+                        text: "给本节课建一份"
+                        enabled: root.lessonInClass && root.rosterScopeValue === "lesson"
+                        onClicked: if (backend) backend.createScopeForCurrent()
+                    }
+                    Button {
+                        text: "复制默认名单进来"
+                        enabled: root.editScopeKey !== "__default__"
+                        onClicked: if (backend) backend.copyDefaultToScope(root.editScopeKey)
+                    }
+                    Button {
+                        text: "删掉这份"
+                        enabled: root.editScopeKey !== "__default__"
+                        onClicked: if (backend) backend.deleteScope(root.editScopeKey)
+                    }
+                }
+
+                RowLayout {
+                    spacing: 8
+                    TextField {
+                        id: renameField
+                        Layout.fillWidth: true
+                        placeholderText: "给这份名单改个名字（如：化学 3 班）"
+                    }
+                    Button {
+                        text: "改名"
+                        enabled: root.editScopeKey !== "__default__"
+                        onClicked: {
+                            if (!backend || root.editScopeKey === "__default__") return
+                            var name = renameField.text.trim()
+                            if (name === "") return
+                            backend.renameScope(root.editScopeKey, name)
+                            renameField.text = ""
+                        }
+                    }
+                }
+            }
+        }
+
         // ── 名单 ────────────────────────────────────────────
         Text { text: "名单"; font.bold: true }
 
@@ -515,7 +672,8 @@ PluginPage {
             Layout.fillWidth: true
             icon.name: "ic_fluent_clock_20_regular"
             title: "导入名单"
-            description: "支持 txt 或 Word（.docx）；每行一个名字，可带“1.小明”式序号，导入后自动去除。当前名单：" + root.countValue + " 人"
+            description: "支持 txt 或 Word（.docx）；每行一个名字，可带“1.小明”式序号，导入后自动去除。\n"
+                         + "将导入到「" + root.editScopeLabel + "」，这份当前 " + root.countValue + " 人"
             RowLayout {
                 spacing: 8
                 Button { text: "选择文件..."; onClicked: rosterDialog.open() }
@@ -547,10 +705,10 @@ PluginPage {
         SettingCard {
             Layout.fillWidth: true
             icon.name: "ic_fluent_class_20_regular"
-            title: "名单列表"
+            title: "名单列表 · " + root.editScopeLabel
             description: root.rosterPreview.length > 0
-                         ? "已导入 " + root.rosterPreview.length + " 个名字，点右侧 ✕ 可删除个别同学。"
-                         : "尚未导入名单。"
+                         ? "这份共 " + root.rosterPreview.length + " 个人，点右侧「删除」可去掉个别同学。"
+                         : "这份名单还是空的。"
 
             ColumnLayout {
                 Layout.fillWidth: true

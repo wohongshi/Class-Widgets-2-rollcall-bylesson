@@ -1,12 +1,12 @@
 {
   "id": "com.rollcall",
-  "name": "随机点名",
-  "version": "2.1.3",
+  "name": "随机点名（分课版）",
+  "version": "2.2.0",
   "api_version": "~=0.7.0",
   "entry": "main.py",
-  "author": "松峰",
-  "description": "为ClassWidgets2增加随机点名功能！辅助教学课堂！",
-  "url": "https://github.com/Kryon2025/Class-Widgets-2-rollcall",
+  "author": "松峰（Kryon），分课名单改造：wohongshi",
+  "description": "为 ClassWidgets2 增加随机点名功能，每节课可以各用各的名单。",
+  "url": "https://github.com/wohongshi/Class-Widgets-2-rollcall-bylesson",
   "readme": "README.md",
   "icon": "icon.png"
 }
