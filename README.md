@@ -183,11 +183,19 @@ configs/plugins/com.rollcall/
 
 各版本的变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 
-## 自动发布
+## 打包 / 发版
 
-推送 `v*.*.*` 格式的 tag 即可触发 GitHub Actions：自动用 `cw-plugin-pack` 打包出 `.cwplugin` 与 `.zip`，并用 `cw-plugin-publish` 发布到插件广场、创建 Release。
+本仓库**不带 GitHub Actions**（推 workflow 需要 token 带 `workflow` 权限，这里故意省掉），改用本地一键脚本：
 
-> 本仓库不上架插件广场。没配 `CWPT_TOKEN` 时「发布到插件广场」那一步会失败，只想要 Release 里的安装包就本地跑 `cw-plugin-pack` 后手动上传，或者删掉 workflow 里的 Publish 步骤。
+```bash
+pip install class-widgets-sdk      # 提供 cw-plugin-pack
+bash scripts/make-release.sh       # 出 dist/com.rollcall-<版本>.cwplugin 与 .zip
+bash scripts/make-release.sh --tag # 顺带打 tag、建 Release（需要 gh 已登录）
+```
+
+也可以直接 `cw-plugin-pack` 手动打包，产物在 `.cwplugin` 里就是插件本体，在「设置 → 插件」里导入即可。
+
+> 想让推送 tag 自动打包，就把上游的 `.github/workflows/release.yml` 拿回来，并给 token 补上 `workflow` 权限（`gh auth refresh -s workflow`）；里面的 `cw-plugin-publish`（发布到插件广场）对本仓库没有意义，删掉那一步即可。
 
 ## 名单格式示例
 
