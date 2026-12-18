@@ -1,7 +1,7 @@
 {
   "id": "com.rollcall",
   "name": "随机点名（分课版）",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "api_version": "~=0.7.0",
   "entry": "main.py",
   "author": "松峰（Kryon），分课名单改造：wohongshi",

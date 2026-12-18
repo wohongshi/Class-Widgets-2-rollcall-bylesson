@@ -36,8 +36,7 @@ PluginPage {
     property string srPathValue: ""                    // 手动指定的主程序或目录
     property string srInfoText: "（切到 SecRandom 后自动探测）"
     // ── 分课名单 ──
-    property string rosterScopeValue: "global"   // global=所有课共用 / lesson=每节课各自一份
-    property string groupByValue: "entry"        // entry=按课节 / subject=按科目
+    property string rosterScopeValue: "global"   // global=所有课共用 / lesson=按科目各一份
     property var scopeList: []                   // [{key,label,count,active,editing,current}]
     property string editScopeKey: "__default__"
     property string editScopeLabel: "默认名单"
@@ -75,7 +74,6 @@ PluginPage {
         btnHeightValue = cfg.button_height || 40
         animSecondsValue = cfg.animation_seconds || 3
         rosterScopeValue = cfg.roster_scope || "global"
-        groupByValue = cfg.lesson_group_by || "entry"
         srVersionValue = cfg.secrandom_version || ""
         srPathValue = (typeof backend.currentSecrandomPath === "function")
                       ? backend.currentSecrandomPath() : (cfg.secrandom_path || "")
@@ -106,9 +104,9 @@ PluginPage {
         if (info) {
             if (info.inClass) {
                 lessonInfoText = info.hasLessonRoster
-                    ? "这一节用自己那份名单（" + info.count + " 人），导入/添加只改本节"
-                    : "这一节还没专属名单，暂用默认名单（" + info.count + " 人）；"
-                      + "点「给本节课建一份」就只改本节"
+                    ? "这门科目用自己那份名单（" + info.count + " 人），导入/添加只改它"
+                    : "这门科目还没专属名单，暂用默认名单（" + info.count + " 人）；"
+                      + "点「给这门科目建一份」就只改它"
             } else if (info.scope === "lesson") {
                 lessonInfoText = "当前不在课上，点名用的是默认名单"
             } else {
@@ -551,37 +549,12 @@ PluginPage {
             Layout.fillWidth: true
             icon.name: "ic_fluent_book_20_regular"
             title: "每节课用各自的名单"
-            description: "打开后按课程表分名单：这节课导入谁，就只有这节课点谁；没配名单的课自动回退到默认名单。"
+            description: "打开后按课程表的科目分名单：同一科目（不管哪一节）共用一份，这门科目导入谁就只点谁；没配名单的科目自动回退到默认名单。"
             Switch {
                 checked: root.rosterScopeValue === "lesson"
                 onCheckedChanged: {
                     root.rosterScopeValue = checked ? "lesson" : "global"
                     if (root.ready && backend) backend.setRosterScope(root.rosterScopeValue)
-                }
-            }
-        }
-
-        SettingCard {
-            Layout.fillWidth: true
-            visible: root.rosterScopeValue === "lesson"
-            icon.name: "ic_fluent_organization_20_regular"
-            title: "怎么分"
-            description: "按课节：同一门课的不同节次各算一份（推荐）；按科目：同一科目的所有课时共用一份。"
-            RowLayout {
-                spacing: 8
-                Button {
-                    text: root.groupByValue === "entry" ? "· 按课节" : "按课节"
-                    onClicked: {
-                        root.groupByValue = "entry"
-                        if (root.ready && backend) backend.setLessonGroupBy("entry")
-                    }
-                }
-                Button {
-                    text: root.groupByValue === "subject" ? "· 按科目" : "按科目"
-                    onClicked: {
-                        root.groupByValue = "subject"
-                        if (root.ready && backend) backend.setLessonGroupBy("subject")
-                    }
                 }
             }
         }
@@ -617,7 +590,7 @@ PluginPage {
                                 height: 30
                                 text: (modelData.editing ? "· " : "") + modelData.label
                                       + (modelData.count > 0 ? "（" + modelData.count + "）" : " · 空")
-                                      + (modelData.current ? " 本节" : "")
+                                      + (modelData.current ? " 当前" : "")
                                 onClicked: if (backend) backend.setEditScope(modelData.key)
                             }
                         }
@@ -627,7 +600,7 @@ PluginPage {
                 RowLayout {
                     spacing: 8
                     Button {
-                        text: "给本节课建一份"
+                        text: "给这门科目建一份"
                         enabled: root.lessonInClass && root.rosterScopeValue === "lesson"
                         onClicked: if (backend) backend.createScopeForCurrent()
                     }

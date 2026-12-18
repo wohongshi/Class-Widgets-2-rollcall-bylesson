@@ -20,10 +20,10 @@
 - 抽取策略：默认洗牌队列不重复（取完自动重洗）；开启"概率抽点"后按每人权重加权抽取
 
 分课名单（2.2.0 起）：
-- 设置页「名单范围」可以打开「每节课用各自的名单」：这节课导入谁，就只有这节课点谁
-- 分组方式二选一：按课节（同一门课的不同节次各算一份）/ 按科目（同科目所有课时共用一份）
-- 没配专属名单的课自动回退到默认名单，绝不会出现"某个课点不出人"
-- 同时只能有一份在编辑：设置页会给正在编辑的那份标出处于哪节课
+- 设置页「名单范围」可以打开「每节课用各自的名单」：按科目分组，这门科目导入谁，就只有这门科目点谁
+- 同一科目的所有课时共用一份名单（2.2.1 起不再按节次细分）
+- 没配专属名单的科目自动回退到默认名单，绝不会出现"某节课点不出人"
+- 同时只能有一份在编辑：设置页会给正在编辑的那份标出是不是当前科目的
 """
 
 from __future__ import annotations
@@ -70,8 +70,7 @@ class RollConfig(ConfigBaseModel):
     secrandom_path: str = ""       # 旧版的全局位置；升级时会被搬进每一代自己的格子里
     secrandom_paths: dict = {}     # 每一代自己的位置：{"2": …, "3": …}，互不影响
     # 分课名单
-    roster_scope: str = "global"   # global=所有课共用一份名单 | lesson=每节课各自一份
-    lesson_group_by: str = "entry"  # entry=按课节分 | subject=按科目分
+    roster_scope: str = "global"   # global=所有课共用一份名单 | lesson=按科目各一份名单
 
 
 def _load_secrandom_service():
@@ -188,7 +187,8 @@ class Plugin(CW2Plugin):
         self._roster: list[str] = []        # 默认名单（所有课共用那份）
         self._weights: dict[str, int] = {}  # 默认名单的权重
         # 分课名单：{分组键: {"label": 显示名, "names": [...], "weights": {...}}}
-        # 分组键形如 "entry:<课节id>" / "subject:<科目id>"，老用户没有这个文件就是空表
+        # 分组键形如 "subject:<科目id>"（没有 subjectId 时 "subject:name:<课程名>"）
+        # 老用户没有这个文件就是空表
         self._lessons: dict[str, dict] = {}
         self._edit_key: str | None = None       # 设置页正在编辑哪一份（None=默认名单）
         self._last_lesson_key: str | None = None  # 上一次看到的课节键，用来发现"换课了"
@@ -495,18 +495,22 @@ class Plugin(CW2Plugin):
         return str(getattr(subj, "name", "") or "").strip()
 
     def _lesson_scope_key(self) -> str | None:
-        """当前这节课的分组键；没开分课名单 / 不在课上时返回 None。"""
+        """当前这节课对应的名单分组键：按科目（同科目所有课时共用一份）。
+
+        没开分课名单 / 不在课上时返回 None。
+        没有 subjectId 时退回用课程名当键（还是同一科目共用那份）。
+        """
         if str(self._config.roster_scope) != "lesson":
             return None
         entry = self._current_entry()
         if not entry:
             return None
-        if str(self._config.lesson_group_by) == "subject":
-            sid = str(entry.get("subjectId") or "").strip()
-            if sid:
-                return f"subject:{sid}"
-        eid = str(entry.get("id") or "").strip()
-        return f"entry:{eid}" if eid else None
+        sid = str(entry.get("subjectId") or "").strip()
+        if sid:
+            return f"subject:{sid}"
+        title = (str(entry.get("title") or "").strip()
+                 or self._current_subject_name())
+        return f"subject:name:{title}" if title else None
 
     def _entry_label(self, entry: dict) -> str:
         """给一份名单起名：星期 + 科目/标题 + 起止时间。"""
@@ -529,13 +533,12 @@ class Plugin(CW2Plugin):
         return " ".join(p for p in (day, title, span) if p)
 
     def _default_label(self, key: str) -> str:
-        """新分组的默认显示名。"""
+        """新分组的默认显示名：科目名（拿不到就用键里的 id/课程名）。"""
+        if key.startswith("subject:name:"):
+            return key.split("subject:name:", 1)[-1]
         if key.startswith("subject:"):
             name = self._current_subject_name()
-            return f"{name}（所有课时共用）" if name else key.split(":", 1)[-1]
-        entry = self._current_entry()
-        if entry and key == f"entry:{entry.get('id')}":
-            return self._entry_label(entry)
+            return name or key.split(":", 1)[-1]
         return key.split(":", 1)[-1]
 
     def _new_group(self, key: str) -> dict:
@@ -629,7 +632,6 @@ class Plugin(CW2Plugin):
         return {
             "inClass": bool(entry) and str(self._config.roster_scope) == "lesson",
             "scope": str(self._config.roster_scope),
-            "groupBy": str(self._config.lesson_group_by),
             "key": key or "",
             "label": str(group.get("label") or ""),
             "count": len(self._scope_names(active)),
@@ -642,14 +644,6 @@ class Plugin(CW2Plugin):
     def setRosterScope(self, value: str) -> None:
         """global=所有课共用一份名单 / lesson=每节课各自一份。"""
         self._config.roster_scope = "lesson" if str(value) == "lesson" else "global"
-        self._save_config()
-        self._sync_lesson_scope(force=True)
-        self.configChanged.emit()
-
-    @Slot(str)
-    def setLessonGroupBy(self, value: str) -> None:
-        """entry=按课节分 / subject=同一科目的所有课时共用。"""
-        self._config.lesson_group_by = "subject" if str(value) == "subject" else "entry"
         self._save_config()
         self._sync_lesson_scope(force=True)
         self.configChanged.emit()
@@ -1638,8 +1632,13 @@ class Plugin(CW2Plugin):
             if not isinstance(groups, dict):
                 return
             clean: dict[str, dict] = {}
+            skipped = 0
             for k, g in groups.items():
                 if not isinstance(k, str) or not k or not isinstance(g, dict):
+                    continue
+                # 2.2.0 的按课节分组（entry:…）已废弃，读盘时忽略
+                if not k.startswith("subject:"):
+                    skipped += 1
                     continue
                 names = [str(n).strip() for n in (g.get("names") or [])
                          if isinstance(n, str) and str(n).strip()]
@@ -1654,7 +1653,8 @@ class Plugin(CW2Plugin):
                     "weights": weights,
                 }
             self._lessons = clean
-            logger.info(f"[rollcall] 已载入 {len(clean)} 份分课名单")
+            logger.info(f"[rollcall] 已载入 {len(clean)} 份分课名单"
+                        + (f"（忽略 {skipped} 份旧的按课节分组）" if skipped else ""))
         except Exception as e:
             logger.warning(f"[rollcall] 读取分课名单失败: {e}")
             self._lessons = {}

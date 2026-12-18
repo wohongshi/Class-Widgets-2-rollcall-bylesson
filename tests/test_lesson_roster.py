@@ -252,30 +252,30 @@ def main():
         check("默认名单一轮内不重复", len(picks) == 3 and len(set(picks)) == 3, picks)
         check("默认名单抽的是本班人", set(picks) == {"张三", "李四", "王五"}, picks)
 
-        # 2) 打开分课名单 → 编辑作用域跟到当前课节
+        # 2) 打开分课名单 → 编辑作用域跟到当前科目的那份
         rt.set_lesson("e1", "s-chem", "化学", "化学", "08:00", "08:40")
         p.setRosterScope("lesson")
-        check("开分课后编辑作用域=本节课", p.getEditScope() == "entry:e1", p.getEditScope())
-        check("本节还没名单 → 生效名单=默认名单", p.currentLessonInfo()["source"] == "default")
+        check("开分课后编辑作用域=当前科目", p.getEditScope() == "subject:s-chem", p.getEditScope())
+        check("还没名单 → 生效名单=默认名单", p.currentLessonInfo()["source"] == "default")
         scope_keys = [s["key"] for s in p.getScopes()]
-        check("本节没建组时列表里也有本节占位", "entry:e1" in scope_keys, scope_keys)
+        check("没建组时列表里也有当前科目占位", "subject:s-chem" in scope_keys, scope_keys)
 
-        # 3) 本节导入了另一批人 → 只点本节这批
+        # 3) 化学导入了另一批人 → 化学只点这批
         chem_file = tmp / "chem.txt"
         chem_file.write_text("甲\n乙\n", encoding="utf-8")
         p.importRoster(str(chem_file))
         info = p.currentLessonInfo()
-        check("本节名单 2 人", info["count"] == 2 and info["source"] == "lesson", info)
+        check("化学名单 2 人", info["count"] == 2 and info["source"] == "lesson", info)
         picks = p.pickBatch(2)
-        check("本节只点本节的人", set(picks) == {"甲", "乙"}, picks)
+        check("化学只点化学的人", set(picks) == {"甲", "乙"}, picks)
         default_scope = [s for s in p.getScopes() if s["key"] == "__default__"][0]
-        check("默认名单没被本节导入污染", default_scope["count"] == 3, default_scope)
+        check("默认名单没被化学导入污染", default_scope["count"] == 3, default_scope)
 
-        # 4) 换到没有名单的课 → 回退默认名单，不会点不出人
+        # 4) 换到没有名单的科目 → 回退默认名单，不会点不出人
         rt.set_lesson("e2", "s-math", "数学", "数学", "09:00", "09:40")
         p._on_runtime_tick()
-        check("换课后编辑作用域跟到新一节", p.getEditScope() == "entry:e2", p.getEditScope())
-        check("新一节回退默认名单", p.currentLessonInfo()["source"] == "default")
+        check("换科目后编辑作用域跟到数学", p.getEditScope() == "subject:s-math", p.getEditScope())
+        check("数学还没名单 → 回退默认名单", p.currentLessonInfo()["source"] == "default")
         picks = p.pickBatch(3)
         check("回退时点的是默认名单的人", set(picks) <= {"张三", "李四", "王五"}, picks)
 
@@ -285,37 +285,33 @@ def main():
         picks = p.pickBatch(1)
         check("不在课上也能点（用默认名单）", len(picks) == 1, picks)
 
-        # 6) 按科目分组：同科目各节共用一份
-        p.setLessonGroupBy("subject")
-        rt.set_lesson("e1", "s-chem", "化学", "化学", "08:00", "08:40")
-        p._on_runtime_tick()
-        check("按科目分组键=subject:s-chem", p.getEditScope() == "subject:s-chem", p.getEditScope())
-        p.createScopeForCurrent()
-        info = p.currentLessonInfo()
-        check("科目组建成并把默认名单抄过来", info["hasLessonRoster"] and info["count"] == 3, info)
-        # 同科目另一节，换到 entry 键但科目键相同 → 仍是同一份
+        # 6) 同科目的另一节（不同条目 id、不同时间）共用同一份名单
         rt.set_lesson("e9", "s-chem", "化学", "化学", "14:00", "14:40")
         p._on_runtime_tick()
-        check("同科目别的节次共用同一份", p.getEditScope() == "subject:s-chem"
-              and p.currentLessonInfo()["source"] == "lesson", p.getEditScope())
+        check("同科目别的节次共用同一份", p.getEditScope() == "subject:s-chem", p.getEditScope())
+        info = p.currentLessonInfo()
+        check("回到化学还是那份 2 人名单", info["count"] == 2 and info["source"] == "lesson", info)
 
-        # 7) 权重按作用域分开
+        # 7) 给数学建一份（自动抄默认名单）→ 权重按科目分开
+        rt.set_lesson("e2", "s-math", "数学", "数学", "09:00", "09:40")
+        p._on_runtime_tick()
+        p.createScopeForCurrent()
+        info = p.currentLessonInfo()
+        check("给这门科目建一份并把默认名单抄过来", info["hasLessonRoster"] and info["count"] == 3, info)
         p.setWeight("张三", 5)
-        w = p.getWeights()
-        check("权重只改当前作用域", w.get("张三") == 5, w)
-        p.setEditScope("entry:e1")
-        check("另一个作用域的权重不受影响",
-              p.getWeights().get("张三", 100) == 100 or "张三" not in p.getWeights(),
-              p.getWeights())
+        check("权重只改当前科目", p.getWeights().get("张三") == 5, p.getWeights())
+        p.setEditScope("subject:s-chem")
+        check("另一个科目的权重不受影响", p.getWeights().get("张三", 100) == 100, p.getWeights())
 
         # 8) 持久化：重启后分课名单还在，默认名单也没丢
         p._save_lessons()
         data = json.loads((tmp / ".roll_lessons.json").read_text(encoding="utf-8"))
-        check("分课名单落盘结构对", data["version"] == 1 and "subject:s-chem" in data["groups"], data.keys())
+        check("分课名单落盘结构对",
+              data["version"] == 1 and "subject:s-chem" in data["groups"]
+              and "subject:s-math" in data["groups"], list(data["groups"]))
         rt.set_lesson("e1", "s-chem", "化学", "化学", "08:00", "08:40")
         p2 = new_plugin(tmp, rt)
         p2.setRosterScope("lesson")
-        p2.setLessonGroupBy("subject")
         p2._on_runtime_tick()
         check("重启后分课名单还在", p2.currentLessonInfo()["source"] == "lesson", p2.currentLessonInfo())
         default_scope = [s for s in p2.getScopes() if s["key"] == "__default__"][0]
@@ -323,11 +319,45 @@ def main():
 
         # 9) 删掉一份 → 回到默认名单
         p2.deleteScope("subject:s-chem")
-        check("删掉本节名单后回退默认", p2.currentLessonInfo()["source"] == "default", p2.currentLessonInfo())
+        check("删掉化学名单后回退默认", p2.currentLessonInfo()["source"] == "default", p2.currentLessonInfo())
 
         # 10) 关掉分课名单 → 一律用默认名单
         p2.setRosterScope("global")
-        check("关掉分课后不在课上也用默认名单", p2.currentLessonInfo()["source"] == "default")
+        check("关掉分课后一律用默认名单", p2.currentLessonInfo()["source"] == "default")
+
+        # 11) 没有 subjectId 的条目：按课程名兜底，仍是同科目共用一份
+        rt2 = FakeRuntime()
+        rt2.set_lesson("e5", "", "", "班会", "16:00", "16:40")
+        tmp2 = Path(tempfile.mkdtemp(prefix="rollcall-test-"))
+        try:
+            p3 = new_plugin(tmp2, rt2)
+            p3.setRosterScope("lesson")
+            check("没有 subjectId 时按课程名兜底", p3.getEditScope() == "subject:name:班会", p3.getEditScope())
+            p3.createScopeForCurrent()
+            keys3 = [g["key"] for g in p3.getScopes()]
+            check("兜底分组也建得出名单组", "subject:name:班会" in keys3, keys3)
+        finally:
+            shutil.rmtree(tmp2, ignore_errors=True)
+
+        # 12) 2.2.0 的 entry: 旧分组读盘时被忽略
+        tmp3 = Path(tempfile.mkdtemp(prefix="rollcall-test-"))
+        try:
+            (tmp3 / ".roll_lessons.json").write_text(json.dumps({
+                "version": 1,
+                "groups": {
+                    "entry:e1": {"label": "周二 化学 08:00-08:40", "names": ["旧"], "weights": {}},
+                    "subject:s-chem": {"label": "化学", "names": ["新甲"], "weights": {}},
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+            rt3 = FakeRuntime()
+            rt3.set_lesson("e1", "s-chem", "化学", "化学", "08:00", "08:40")
+            p4 = new_plugin(tmp3, rt3)
+            p4.setRosterScope("lesson")
+            keys = [g["key"] for g in p4.getScopes()]
+            check("旧的 entry: 分组载入时被丢弃", "entry:e1" not in keys and "subject:s-chem" in keys, keys)
+            check("保留的科目分组有人", p4.currentLessonInfo()["count"] == 1, p4.currentLessonInfo())
+        finally:
+            shutil.rmtree(tmp3, ignore_errors=True)
 
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
